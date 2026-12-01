@@ -51,3 +51,15 @@ The historical predecessor was `ores-truffle-oreslang/oreslang-static-analysis.r
 Rust static analysis and reviewable source diagnostic rules belong here; compiler semantics must not be independently invented outside real backend validation. [atto-lang](https://github.com/atto-lang) owns language, tooling and portable libraries; [atto-co](https://github.com/atto-co) separately governs commercial deployment, tenant infrastructure, identity, registry and billing. Any further original-ID transfer or managed-product carve-out requires separate owner authorization. This document authorizes no direct legacy-org transfer to atto-co.
 
 Before an actual transfer, coordinate through [migration issue #26](https://github.com/ores-truffle-oreslang/.github/issues/26) and authorized source/target administrators and independent security reviewers. Inventory repository numeric ID, exact head/tree, history, visibility, access, rulesets, open PRs, releases, packages, CI/runners, secrets, deploy keys, apps, webhooks, Pages, consumers and rollback ownership. Never mirror private source without authorization. Verify unchanged ID/history/tree and restored controls after transfer, then execute exact-head tests before changing consumer references. Zero-step CI is NOT_EXECUTED; host-only and source-free tests are not compiled guest evidence.
+
+## Project scope
+
+Static diagnostics and idiomatic lint rules for correctness and maintainability.
+
+## First milestone
+
+Use stable diagnostics and test proposed fixes with the formatter and CLI.
+
+## Related proposals
+
+This project covers the scope proposed under `atto-linter.rs`.
