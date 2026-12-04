@@ -1,9 +1,12 @@
-[package]
-name = "atto-static-analysis"
-version = "0.1.0"
-edition = "2021"
-publish = false
-description = "Dependency-free source preflight for AttoLang static analysis"
+[workspace]
+resolver = "2"
+members = ["crates/ores-analysis", "crates/ores-analyze"]
 
-[lib]
-path = "src/lib.rs"
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
