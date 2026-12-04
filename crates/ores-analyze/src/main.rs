@@ -5,6 +5,7 @@ use ores_analysis::{
     layout::{analyze_layout, LayoutProgram},
     safety::{analyze_safety, SafetyProfile, SafetyProgram},
     shared_facts::SharedFactsV0,
+    source_preflight::{scan_unsafe, MAX_SOURCE_BYTES},
     Profile, Program, MAX_IR_BYTES,
 };
 use std::{
@@ -70,6 +71,51 @@ fn read_flow_input(path: &str) -> io::Result<String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+
+    if let [_, flag, path] = args.as_slice() {
+        if flag == "--lint-preview" {
+            let source =
+                match read_limited_path(path, MAX_SOURCE_BYTES as u64, "source exceeds 1 MiB") {
+                    Ok(source) => source,
+                    Err(error) => {
+                        eprintln!("cannot read source: {error}");
+                        return ExitCode::from(2);
+                    }
+                };
+            let findings = match scan_unsafe(&source) {
+                Ok(findings) => findings,
+                Err(error) => {
+                    eprintln!("lexical preview unavailable: {error:?}");
+                    return ExitCode::from(2);
+                }
+            };
+            let rows: Vec<_> = findings
+                .iter()
+                .map(|finding| {
+                    serde_json::json!({
+                        "code": finding.code,
+                        "byte_offset": finding.byte_offset,
+                        "line": finding.line,
+                        "byte_column": finding.byte_column,
+                        "scalar_column": finding.scalar_column,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "advisory_only": true,
+                    "compiler_certified": false,
+                    "findings": rows,
+                })
+            );
+            return if findings.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            };
+        }
+    }
 
     if let [_, flag, path, mode] = args.as_slice() {
         if flag == "--flow" {
@@ -244,7 +290,7 @@ fn main() -> ExitCode {
         [_, flag, path, profile] if flag == "--safety" => (true, path.as_str(), profile.as_str()),
         _ => {
             eprintln!(
-                "usage: ores-analyze [--safety|--cfg] <input.json|-> <general|soft|hard> | --static-facts <input.json|-> general | --layout <input.json|->"
+                "usage: ores-analyze [--safety|--cfg] <input.json|-> <general|soft|hard> | --static-facts <input.json|-> general | --layout <input.json|-> | --lint-preview <file.atto|->"
             );
             return ExitCode::from(2);
         }

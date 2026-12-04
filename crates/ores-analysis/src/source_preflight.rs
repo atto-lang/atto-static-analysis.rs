@@ -3,6 +3,7 @@
 
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_COMMENT_DEPTH: usize = 1024;
+pub const MAX_FINDINGS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -11,6 +12,7 @@ pub enum Kind {
     UnterminatedBlockComment,
     BlockCommentTooDeep,
     UnterminatedLiteral,
+    TooManyFindings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,12 @@ fn diagnostic(source: &str, offset: usize, kind: Kind) -> Diagnostic {
 /// Does not parse interpolation, identifiers, symbols, types or ownership.
 /// Size then NUL checks precede container diagnostics deterministically.
 pub fn preflight(source: &str) -> Result<(), Diagnostic> {
+    walk_visible(source, |_, _| {})
+}
+
+// Emit only complete UTF-8 spans outside opaque containers. A callback never
+// grants parser authority; lexical errors invalidate all provisional findings.
+fn walk_visible(source: &str, mut visible: impl FnMut(usize, &str)) -> Result<(), Diagnostic> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(diagnostic(source, MAX_SOURCE_BYTES, Kind::SourceTooLarge));
     }
@@ -51,7 +59,14 @@ pub fn preflight(source: &str) -> Result<(), Diagnostic> {
     }
 
     let mut i = 0;
+    let mut visible_start = 0;
     while i < bytes.len() {
+        let opaque = bytes[i..].starts_with(b"//")
+            || bytes[i..].starts_with(b"/*")
+            || matches!(bytes[i], b'\'' | b'"' | b'\x60');
+        if opaque && visible_start < i {
+            visible(visible_start, &source[visible_start..i]);
+        }
         if bytes[i..].starts_with(b"//") {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -100,8 +115,103 @@ pub fn preflight(source: &str) -> Result<(), Diagnostic> {
         } else {
             i += 1;
         }
+        if opaque {
+            visible_start = i;
+        }
+    }
+    if visible_start < bytes.len() {
+        visible(visible_start, &source[visible_start..]);
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finding {
+    pub byte_offset: usize,
+    pub line: usize,
+    pub byte_column: usize,
+    pub scalar_column: usize,
+    pub code: &'static str,
+}
+
+fn is_ident(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn skip_ident(text: &str, mut i: usize) -> usize {
+    while i < text.len() {
+        let ch = text[i..].chars().next().expect("scalar boundary");
+        if !is_ident(ch) {
+            break;
+        }
+        i += ch.len_utf8();
+    }
+    i
+}
+
+/// Bounded advisory preview, not a language lexer or a safety certificate.
+/// Masks opaque containers and an immediately adjacent #identifier. Unicode
+/// alphanumeric runs are conservative token boundaries, not the full grammar.
+/// Malformed input takes precedence over the finding budget; no partial report.
+pub fn scan_unsafe(source: &str) -> Result<Vec<Finding>, Diagnostic> {
+    let mut offsets = Vec::new();
+    let mut overflow = None;
+    walk_visible(source, |base, text| {
+        if overflow.is_some() {
+            return;
+        }
+        let mut i = 0;
+        while i < text.len() {
+            let ch = text[i..].chars().next().expect("scalar boundary");
+            if ch == '#' {
+                i = skip_ident(text, i + 1);
+            } else if is_ident(ch) {
+                let start = i;
+                i = skip_ident(text, i);
+                if &text[start..i] == "unsafe" {
+                    if offsets.len() == MAX_FINDINGS {
+                        overflow = Some(base + start);
+                        return;
+                    }
+                    offsets.push(base + start);
+                }
+            } else {
+                i += ch.len_utf8();
+            }
+        }
+    })?;
+    if let Some(offset) = overflow {
+        return Err(diagnostic(source, offset, Kind::TooManyFindings));
+    }
+
+    // Advance one cursor across the original source, including masked spans.
+    // Each scalar is visited at most once; no per-finding prefix rescans.
+    let mut cursor = 0;
+    let mut line = 1;
+    let mut byte_column = 1;
+    let mut scalar_column = 1;
+    let mut findings = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        for ch in source[cursor..offset].chars() {
+            if ch == '\n' {
+                line += 1;
+                byte_column = 1;
+                scalar_column = 1;
+            } else {
+                byte_column += ch.len_utf8();
+                scalar_column += 1;
+            }
+        }
+        findings.push(Finding {
+            byte_offset: offset,
+            line,
+            byte_column,
+            scalar_column,
+            code: "ATTO001",
+        });
+        cursor = offset;
+    }
+    Ok(findings)
 }
 
 #[cfg(test)]
@@ -195,5 +305,106 @@ mod tests {
                 byte_column: 2 * MAX_COMMENT_DEPTH + 1,
             })
         );
+    }
+
+    #[test]
+    fn lint_preserves_original_controls_and_utf8_coordinates() {
+        let source = "α unsafe;\n  unsafe\nunsafe_extra; αunsafe; 123unsafe";
+        let findings = scan_unsafe(source).unwrap();
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            findings[0],
+            Finding {
+                byte_offset: 3,
+                line: 1,
+                byte_column: 4,
+                scalar_column: 3,
+                code: "ATTO001",
+            }
+        );
+        assert_eq!(findings[1].line, 2);
+        assert_eq!(findings[1].byte_column, 3);
+        let source = "// unsafe\n/* outer unsafe /* nested unsafe */ still unsafe */\n\"unsafe\" 'unsafe' #unsafe #\"unsafe\" \x60unsafe\x60\nunsafe;";
+        let findings = scan_unsafe(source).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, 4);
+        assert_eq!(findings[0].byte_column, 1);
+        assert!(scan_unsafe("\"escaped \\\" unsafe\" /* unsafe */")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn lint_budgets_and_invalid_container_precedence() {
+        let exact = "unsafe ".repeat(MAX_FINDINGS);
+        assert_eq!(scan_unsafe(&exact).unwrap().len(), MAX_FINDINGS);
+        let excess = format!("{exact}unsafe");
+        let error = scan_unsafe(&excess).unwrap_err();
+        assert_eq!(error.kind, Kind::TooManyFindings);
+        assert_eq!(error.byte_offset, exact.len());
+        let malformed = format!("{excess} /*");
+        assert_eq!(
+            scan_unsafe(&malformed).unwrap_err().kind,
+            Kind::UnterminatedBlockComment
+        );
+        assert_eq!(
+            scan_unsafe(&format!("{excess}\0")).unwrap_err().kind,
+            Kind::NulByte
+        );
+        assert_eq!(
+            scan_unsafe(&"x".repeat(MAX_SOURCE_BYTES + 1))
+                .unwrap_err()
+                .kind,
+            Kind::SourceTooLarge
+        );
+    }
+
+    #[test]
+    fn exhaustive_composition_of_opaque_and_visible_atoms() {
+        // Independent construction oracle: only atom zero contains a finding.
+        // A separating space makes each atom independent of its neighbors.
+        let atoms = [
+            "unsafe",
+            "unsafe_extra",
+            "αunsafe",
+            "123unsafe",
+            "#unsafe",
+            "#\"unsafe\"",
+            "/* unsafe /* unsafe */ */",
+            "// unsafe\n",
+            "\"escaped \\\" unsafe\"",
+            "\x60unsafe\x60",
+            "é\n",
+        ];
+        for mut case in 0..atoms.len().pow(4) {
+            let mut source = String::new();
+            let mut expected = Vec::new();
+            for _ in 0..4 {
+                let index = case % atoms.len();
+                case /= atoms.len();
+                if index == 0 {
+                    expected.push(source.len());
+                }
+                source.push_str(atoms[index]);
+                source.push(' ');
+            }
+            assert_eq!(preflight(&source), Ok(()));
+            let findings = scan_unsafe(&source).unwrap();
+            assert_eq!(
+                findings.iter().map(|f| f.byte_offset).collect::<Vec<_>>(),
+                expected,
+                "{source:?}"
+            );
+            for finding in findings {
+                let prefix = &source[..finding.byte_offset];
+                let tail = prefix.rsplit('\n').next().unwrap();
+                assert_eq!(
+                    finding.line,
+                    prefix.bytes().filter(|&b| b == b'\n').count() + 1
+                );
+                assert_eq!(finding.byte_column, tail.len() + 1);
+                assert_eq!(finding.scalar_column, tail.chars().count() + 1);
+            }
+        }
     }
 }
