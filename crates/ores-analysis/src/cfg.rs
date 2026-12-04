@@ -1024,7 +1024,11 @@ mod tests {
         let fixture = base(
             r#"[{"id":"a","events":[{"kind":"compute","units":0}],"terminator":{"kind":"return"}}]"#,
         );
-        for profile in [SafetyProfile::General, SafetyProfile::Soft, SafetyProfile::Hard] {
+        for profile in [
+            SafetyProfile::General,
+            SafetyProfile::Soft,
+            SafetyProfile::Hard,
+        ] {
             let report = run(&fixture, profile);
             assert!(has(&report, "ORES-CFG303"));
             assert!(!report.admitted_to_static_gate);
@@ -1113,7 +1117,9 @@ mod tests {
     #[test]
     fn cooperative_yield_rejects_live_loan_even_when_later_released() {
         let r = run(
-            &base(r#"[{"id":"a","events":[{"kind":"define","place":"x"},{"kind":"borrow","place":"x","loan":"l","mutable":false},{"kind":"cooperate"},{"kind":"end_borrow","loan":"l"}],"terminator":{"kind":"return"}}]"#),
+            &base(
+                r#"[{"id":"a","events":[{"kind":"define","place":"x"},{"kind":"borrow","place":"x","loan":"l","mutable":false},{"kind":"cooperate"},{"kind":"end_borrow","loan":"l"}],"terminator":{"kind":"return"}}]"#,
+            ),
             SafetyProfile::General,
         );
         assert!(has(&r, "ORES-CFG202"));
@@ -1123,7 +1129,9 @@ mod tests {
     #[test]
     fn cooperative_yield_after_end_borrow_is_valid() {
         let r = run(
-            &base(r#"[{"id":"a","events":[{"kind":"define","place":"x"},{"kind":"borrow","place":"x","loan":"l","mutable":false},{"kind":"end_borrow","loan":"l"},{"kind":"cooperate"}],"terminator":{"kind":"return"}}]"#),
+            &base(
+                r#"[{"id":"a","events":[{"kind":"define","place":"x"},{"kind":"borrow","place":"x","loan":"l","mutable":false},{"kind":"end_borrow","loan":"l"},{"kind":"cooperate"}],"terminator":{"kind":"return"}}]"#,
+            ),
             SafetyProfile::General,
         );
         assert!(r.admitted_to_static_gate, "{:?}", r.diagnostics);

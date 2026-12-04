@@ -160,10 +160,7 @@ mod tests {
         let mut source = "x".repeat(MAX_SOURCE_BYTES);
         assert_eq!(preflight(&source), Ok(()));
         source.push('\0');
-        assert_eq!(
-            preflight(&source).unwrap_err().kind,
-            Kind::SourceTooLarge
-        );
+        assert_eq!(preflight(&source).unwrap_err().kind, Kind::SourceTooLarge);
         let source = format!("{}é", "x".repeat(MAX_SOURCE_BYTES - 1));
         assert_eq!(
             preflight(&source),

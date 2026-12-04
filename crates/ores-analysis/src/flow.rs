@@ -915,11 +915,8 @@ mod tests {
 
     #[test]
     fn explicit_zero_cost_compute_is_not_work_evidence() {
-        let p: FlowProgram = serde_json::from_str(&SAFE.replace(
-            r#""units":2"#,
-            r#""units":0"#,
-        ))
-        .unwrap();
+        let p: FlowProgram =
+            serde_json::from_str(&SAFE.replace(r#""units":2"#, r#""units":0"#)).unwrap();
         for profile in [FlowProfile::General, FlowProfile::Soft, FlowProfile::Hard] {
             let report = analyze_flow(&p, profile);
             assert!(report.diagnostics.iter().any(|d| d.code == "ORES-FLOW303"));

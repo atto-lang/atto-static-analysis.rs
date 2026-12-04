@@ -165,10 +165,7 @@ fn cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>> {
         targets: Vec<&'a str>,
         next: usize,
     }
-    fn successors<'a>(
-        edges: &'a BTreeMap<String, BTreeSet<String>>,
-        node: &str,
-    ) -> Vec<&'a str> {
+    fn successors<'a>(edges: &'a BTreeMap<String, BTreeSet<String>>, node: &str) -> Vec<&'a str> {
         edges
             .get(node)
             .map(|targets| targets.iter().map(String::as_str).collect())
@@ -255,7 +252,7 @@ pub fn analyze_safety(program: &SafetyProgram, profile: SafetyProfile) -> Safety
             admitted_to_static_gate: false,
             hard_realtime_certified: false,
             diagnostics,
-            lock_order_edges: edges,
+            lock_order_edges: BTreeMap::new(),
         };
     }
     let mut function_names = HashSet::new();
@@ -627,14 +624,14 @@ mod tests {
     }
     #[test]
     fn empty_manifest_cannot_pass_static_admission() {
-        let p: SafetyProgram = serde_json::from_str(
-            r#"{"schema_version":1,"effects_complete":true,"functions":[]}"#,
-        )
-        .unwrap();
+        let p: SafetyProgram =
+            serde_json::from_str(r#"{"schema_version":1,"effects_complete":true,"functions":[]}"#)
+                .unwrap();
         let r = analyze_safety(&p, SafetyProfile::Hard);
         assert!(!r.admitted_to_static_gate);
         assert!(r.diagnostics.iter().any(|d| d.code == "ORES-SAF004"));
         assert!(!r.hard_realtime_certified);
+        assert!(r.lock_order_edges.is_empty());
     }
 
     #[test]
@@ -733,7 +730,10 @@ mod tests {
                 .or_default()
                 .insert(format!("L{}", i + 1));
         }
-        assert!(cycle(&edges).is_none(), "long acyclic lock orders are valid");
+        assert!(
+            cycle(&edges).is_none(),
+            "long acyclic lock orders are valid"
+        );
         edges
             .entry("L10000".into())
             .or_default()
@@ -749,7 +749,10 @@ mod tests {
         let p: SafetyProgram = serde_json::from_str(r#"{"schema_version":1,"effects_complete":true,"functions":[
         {"name":"a","control_flow":"linear","max_uninterrupted_units":10,"allow_error_propagation":false,"events":[{"kind":"lock","id":"X"},{"kind":"lock","id":"Y"},{"kind":"unlock","id":"Y"},{"kind":"unlock","id":"X"}]},
         {"name":"b","control_flow":"linear","max_uninterrupted_units":10,"allow_error_propagation":false,"events":[{"kind":"lock","id":"Y"},{"kind":"lock","id":"X"},{"kind":"unlock","id":"X"},{"kind":"unlock","id":"Y"}]}]}"#).unwrap();
-        assert!(codes(&p, SafetyProfile::Hard).contains(&"ORES-SAF204"));
+        let report = analyze_safety(&p, SafetyProfile::Hard);
+        assert!(report.diagnostics.iter().any(|d| d.code == "ORES-SAF204"));
+        assert_eq!(report.lock_order_edges["X"], vec!["Y".to_owned()]);
+        assert_eq!(report.lock_order_edges["Y"], vec!["X".to_owned()]);
     }
     #[test]
     fn cooperate_with_live_lock_is_rejected_in_linear_safety() {
@@ -801,7 +804,11 @@ mod tests {
     #[test]
     fn zero_cost_compute_cannot_be_admitted_as_work_evidence() {
         let p = case(r#"[{"kind":"compute","units":0}]"#, Some(10));
-        for profile in [SafetyProfile::General, SafetyProfile::Soft, SafetyProfile::Hard] {
+        for profile in [
+            SafetyProfile::General,
+            SafetyProfile::Soft,
+            SafetyProfile::Hard,
+        ] {
             let report = analyze_safety(&p, profile);
             assert!(report.diagnostics.iter().any(|d| d.code == "ORES-SAF304"));
             assert!(!report.admitted_to_static_gate);
