@@ -5,6 +5,7 @@ pub mod flow;
 pub mod layout;
 pub mod safety;
 pub mod shared_facts;
+pub mod source_preflight;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

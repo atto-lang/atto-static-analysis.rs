@@ -32,7 +32,11 @@ fn read_limited(
     Ok(data)
 }
 
-fn read_limited_path(path: &str, max_bytes: u64, error_message: &'static str) -> io::Result<String> {
+fn read_limited_path(
+    path: &str,
+    max_bytes: u64,
+    error_message: &'static str,
+) -> io::Result<String> {
     if path == "-" {
         read_limited(io::stdin().lock(), max_bytes, error_message)
     } else {
