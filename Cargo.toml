@@ -1,12 +1,12 @@
-[package]
-name = "atto-static-analysis"
-version = "0.1.0"
+[workspace]
+resolver = "2"
+members = ["crates/ores-analysis", "crates/ores-analyze"]
+
+[workspace.package]
 edition = "2021"
+license = "Apache-2.0"
+version = "0.1.0"
 
-[lib]
-name = "atto_static_analysis"
-path = "src/lib.rs"
-
-[[bin]]
-name = "atto-lint-preview"
-path = "src/main.rs"
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
