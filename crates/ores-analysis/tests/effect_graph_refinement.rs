@@ -150,3 +150,58 @@ fn all_cyclic_graphs_reject_unproven_recursive_work_in_both_orders() {
     }
     assert_eq!(graphs, 487);
 }
+
+#[test]
+fn recursive_may_effects_match_independent_transitive_closure() {
+    use ores_analysis::may_effects::{infer, BLOCK, FOREIGN_MUTATION, SUSPEND};
+    for mask in 0..EDGES {
+        let reach = closure(mask);
+        for assignment in 0..64 {
+            let got = infer(&program(mask, assignment, false)).unwrap();
+            let reversed = infer(&program(mask, assignment, true)).unwrap();
+            assert_eq!(got, reversed);
+            for (root, reachable) in reach.iter().enumerate() {
+                let mut expected = 0;
+                for (node, &via) in reachable.iter().enumerate() {
+                    if node == root || via {
+                        expected |= match (assignment >> (node * 2)) & 3 {
+                            1 => BLOCK,
+                            2 => SUSPEND,
+                            3 => FOREIGN_MUTATION,
+                            _ => 0,
+                        };
+                    }
+                }
+                assert_eq!(got[&format!("f{root}")], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_propagates_but_zero_trip_bodies_do_not() {
+    use ores_analysis::may_effects::{infer, ALLOCATE, UNKNOWN};
+    let program = Program {
+        schema_version: 1,
+        functions: vec![
+            Function {
+                name: "a".into(),
+                operations: vec![Operation::Call { target: "b".into() }],
+            },
+            Function {
+                name: "b".into(),
+                operations: vec![
+                    Operation::Allocate { bytes: None },
+                    Operation::IndirectCall,
+                    Operation::Loop {
+                        iterations: Some(0),
+                        operations: vec![Operation::BlockingIo],
+                    },
+                ],
+            },
+        ],
+    };
+    let rows = infer(&program).unwrap();
+    assert_eq!(rows["a"], ALLOCATE | UNKNOWN);
+    assert_eq!(rows["b"], ALLOCATE | UNKNOWN);
+}
