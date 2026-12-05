@@ -3,6 +3,7 @@
 pub mod cfg;
 pub mod flow;
 pub mod layout;
+pub mod may_effects;
 pub mod safety;
 pub mod shared_facts;
 pub mod source_preflight;
