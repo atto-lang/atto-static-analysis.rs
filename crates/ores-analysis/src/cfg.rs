@@ -658,13 +658,13 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
                         }
                     }
                     Event::Wait { bounded } => {
-                        if !bounded || !state.held_locks.is_empty() {
+                        if !bounded || !state.held_locks.is_empty() || !state.loans.is_empty() {
                             diagnostic(
                                 &mut diagnostics,
                                 "ORES-CFG204",
                                 &f.name,
                                 at,
-                                "unbounded wait / wait under lock",
+                                "unbounded wait or wait with live loan/lock",
                             );
                         }
                     }
@@ -869,6 +869,22 @@ mod tests {
         assert!(!r.hard_realtime_certified);
     }
 
+    #[test]
+    fn bounded_wait_requires_all_loans_ended_on_cfg_paths() {
+        for mutable in [false, true] {
+            for release_first in [false, true] {
+                let borrow = format!(r#"{{"kind":"borrow","place":"x","loan":"a","mutable":{mutable}}}"#);
+                let end = r#"{"kind":"end_borrow","loan":"a"}"#;
+                let wait = r#"{"kind":"wait","bounded":true}"#;
+                let events = if release_first { format!("{borrow},{end},{wait}") }
+                    else { format!("{borrow},{wait},{end}") };
+                let blocks = format!(r#"[{{"id":"a","events":[{{"kind":"define","place":"x"}}],"terminator":{{"kind":"jump","target":"b"}}}},{{"id":"b","events":[{events}],"terminator":{{"kind":"return"}}}}]"#);
+                let r = run(&base(&blocks), SafetyProfile::General);
+                assert_eq!(has(&r, "ORES-CFG204"), !release_first);
+                assert_eq!(r.admitted_to_static_gate, release_first, "{:?}", r.diagnostics);
+            }
+        }
+    }
     #[test]
     fn straight_line_valid() {
         let r = run(
