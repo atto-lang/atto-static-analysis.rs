@@ -882,8 +882,123 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
         lock_order_edges: edges.into_iter().map(|(k,v)| (k,v.into_iter().collect())).collect(),
     }
 }
+
+/// Upper bounds on explicitly declared compute units between a successful
+/// exclusive acquisition and its matched release in the acyclic scalar CFG.
+/// This is NOT a wall-clock bound, full work bound or compiler attestation.
+/// No implicit cost is assigned to memory, cleanup or resource operations.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HoldWorkError {
+    InvalidCfg,
+    UnsupportedHeldEffect,
+    Overflow,
+    InconsistentHold,
+}
+
+/// Restricted candidate analysis. A nested acquisition can itself block;
+/// therefore it is rejected while any resource is held. Only explicit
+/// positive-cost Compute events may occur inside a held interval.
+/// Branch terminators and release are abstract model operations, not
+/// measured or bounded real execution time. The existing CFG gate remains
+/// authoritative for ownership, effects, ordering, and complete releases.
+pub fn declared_hold_compute_bounds(
+    program: &CfgProgram,
+) -> Result<BTreeMap<String, u64>, HoldWorkError> {
+    if !analyze_cfg(program, SafetyProfile::General).admitted_to_static_gate {
+        return Err(HoldWorkError::InvalidCfg);
+    }
+    let mut bounds = BTreeMap::<String, u64>::new();
+    for function in &program.functions {
+        let (indexes, order) = predecessors_and_order(function, &mut Vec::new())
+            .ok_or(HoldWorkError::InvalidCfg)?;
+        // A join keeps the maximum cumulative cost for the same held identity.
+        // None represents no live acquisition, not an unknown bound.
+        let mut incoming = HashMap::<String, Option<(String, u64)>>::new();
+        incoming.insert(function.entry.clone(), None);
+        for id in order {
+            let mut held = incoming.remove(&id).ok_or(HoldWorkError::InvalidCfg)?;
+            let block = &function.blocks[*indexes.get(&id).ok_or(HoldWorkError::InvalidCfg)?];
+            for event in &block.events {
+                match event {
+                    Event::Lock { id } if held.is_none() => held = Some((id.clone(), 0)),
+                    Event::Unlock { id } => {
+                        let (lock, cost) = held.take().ok_or(HoldWorkError::InconsistentHold)?;
+                        if lock != *id {
+                            return Err(HoldWorkError::InconsistentHold);
+                        }
+                        bounds.entry(lock).and_modify(|v| *v = (*v).max(cost)).or_insert(cost);
+                    }
+                    Event::Compute { units: Some(units) } if held.is_some() && *units > 0 => {
+                        let (_, cost) = held.as_mut().ok_or(HoldWorkError::InconsistentHold)?;
+                        *cost = cost.checked_add(*units).ok_or(HoldWorkError::Overflow)?;
+                    }
+                    _ if held.is_some() => return Err(HoldWorkError::UnsupportedHeldEffect),
+                    _ => {}
+                }
+            }
+            let targets = match &block.terminator {
+                Terminator::Return => {
+                    if held.is_some() {
+                        return Err(HoldWorkError::InconsistentHold);
+                    }
+                    Vec::new()
+                }
+                Terminator::Jump { target } => vec![target],
+                Terminator::Branch { then_block, else_block, .. } => vec![then_block, else_block],
+            };
+            for target in targets {
+                match incoming.entry(target.clone()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(held.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        match (entry.get_mut(), &held) {
+                            (None, None) => {}
+                            (Some((old_id, old)), Some((new_id, new))) if old_id == new_id => {
+                                *old = (*old).max(*new);
+                            }
+                            _ => return Err(HoldWorkError::InconsistentHold),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(bounds)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hold_work_uses_worst_branch_and_excludes_outside_compute() {
+        let p: CfgProgram = serde_json::from_str(&base(r#"[
+          {"id":"a","events":[{"kind":"define","place":"cond"},{"kind":"compute","units":100},{"kind":"lock","id":"L"},{"kind":"compute","units":2}],"terminator":{"kind":"branch","condition":"cond","then_block":"b","else_block":"c"}},
+          {"id":"b","events":[{"kind":"compute","units":7}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"c","events":[{"kind":"compute","units":3}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"d","events":[{"kind":"compute","units":4},{"kind":"unlock","id":"L"},{"kind":"compute","units":100},{"kind":"lock","id":"L"},{"kind":"compute","units":1},{"kind":"unlock","id":"L"}],"terminator":{"kind":"return"}}
+        ]"#)).unwrap();
+        assert_eq!(declared_hold_compute_bounds(&p).unwrap()["L"], 13);
+    }
+
+    #[test]
+    fn hold_work_rejects_unsupported_effects_and_unbalanced_paths() {
+        for events in [
+            r#"{"kind":"lock","id":"inner"},{"kind":"unlock","id":"inner"}"#,
+            r#"{"kind":"allocate","bytes":0}"#,
+            r#"{"kind":"define","place":"x"}"#,
+            r#"{"kind":"compute","units":null}"#,
+            r#"{"kind":"compute","units":18446744073709551615},{"kind":"compute","units":1}"#,
+            r#"{"kind":"wait","bounded":true}"#,
+            r#"{"kind":"call","target":"f"}"#,
+        ] {
+            let blocks = format!(r#"[{{"id":"a","events":[{{"kind":"lock","id":"L"}},{events},{{"kind":"unlock","id":"L"}}],"terminator":{{"kind":"return"}}}}]"#);
+            let p: CfgProgram = serde_json::from_str(&base(&blocks)).unwrap();
+            assert!(declared_hold_compute_bounds(&p).is_err(), "{events}");
+        }
+        let p: CfgProgram = serde_json::from_str(&base(r#"[{"id":"a","events":[{"kind":"lock","id":"L"}],"terminator":{"kind":"return"}}]"#)).unwrap();
+        assert_eq!(declared_hold_compute_bounds(&p), Err(HoldWorkError::InvalidCfg));
+    }
+
     use super::*;
     fn run(body: &str, mode: SafetyProfile) -> CfgReport {
         let program: CfgProgram = serde_json::from_str(body).unwrap();
