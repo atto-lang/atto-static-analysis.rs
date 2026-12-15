@@ -684,15 +684,29 @@ mod tests {
     fn bounded_wait_requires_all_loans_ended_in_linear_trace() {
         for mutable in [false, true] {
             for release_first in [false, true] {
-                let borrow = format!(r#"{{"kind":"borrow","place":"x","loan":"a","mutable":{mutable}}}"#);
+                let borrow =
+                    format!(r#"{{"kind":"borrow","place":"x","loan":"a","mutable":{mutable}}}"#);
                 let end = r#"{"kind":"end_borrow","loan":"a"}"#;
                 let wait = r#"{"kind":"wait","bounded":true}"#;
-                let events = if release_first { format!("{borrow},{end},{wait}") }
-                    else { format!("{borrow},{wait},{end}") };
-                let p = case(&format!(r#"[{{"kind":"define","place":"x"}},{events}]"#), Some(10));
+                let events = if release_first {
+                    format!("{borrow},{end},{wait}")
+                } else {
+                    format!("{borrow},{wait},{end}")
+                };
+                let p = case(
+                    &format!(r#"[{{"kind":"define","place":"x"}},{events}]"#),
+                    Some(10),
+                );
                 let r = analyze_safety(&p, SafetyProfile::General);
-                assert_eq!(r.diagnostics.iter().any(|d| d.code == "ORES-SAF202"), !release_first);
-                assert_eq!(r.admitted_to_static_gate, release_first, "{:?}", r.diagnostics);
+                assert_eq!(
+                    r.diagnostics.iter().any(|d| d.code == "ORES-SAF202"),
+                    !release_first
+                );
+                assert_eq!(
+                    r.admitted_to_static_gate, release_first,
+                    "{:?}",
+                    r.diagnostics
+                );
             }
         }
     }

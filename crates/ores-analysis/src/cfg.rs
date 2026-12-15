@@ -389,9 +389,9 @@ fn call_wait_effects(program: &CfgProgram) -> Option<BTreeMap<String, u8>> {
                     }
                     Event::Wait { bounded: false } => Some(Operation::UnboundedWait),
                     Event::UnsafeFfi => Some(Operation::UnsafeFfi),
-                    Event::Call { target } if valid_identifier(target) => {
-                        Some(Operation::Call { target: target.clone() })
-                    }
+                    Event::Call { target } if valid_identifier(target) => Some(Operation::Call {
+                        target: target.clone(),
+                    }),
                     Event::Call { .. } => Some(Operation::IndirectCall),
                     _ => None,
                 })
@@ -738,7 +738,9 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
                         "unchecked FFI contract",
                     ),
                     Event::Call { target } => {
-                        use crate::may_effects::{BLOCK, SUSPEND, UNBOUNDED_WAIT, UNKNOWN, UNSAFE_FFI};
+                        use crate::may_effects::{
+                            BLOCK, SUSPEND, UNBOUNDED_WAIT, UNKNOWN, UNSAFE_FFI,
+                        };
                         let bits = wait_effects
                             .as_ref()
                             .and_then(|rows| rows.get(target))
@@ -909,8 +911,8 @@ pub fn declared_hold_compute_bounds(
     }
     let mut bounds = BTreeMap::<String, u64>::new();
     for function in &program.functions {
-        let (indexes, order) = predecessors_and_order(function, &mut Vec::new())
-            .ok_or(HoldWorkError::InvalidCfg)?;
+        let (indexes, order) =
+            predecessors_and_order(function, &mut Vec::new()).ok_or(HoldWorkError::InvalidCfg)?;
         // A join keeps the maximum cumulative cost for the same held identity.
         // None represents no live acquisition, not an unknown bound.
         let mut incoming = HashMap::<String, Option<(String, u64)>>::new();
@@ -926,7 +928,10 @@ pub fn declared_hold_compute_bounds(
                         if lock != *id {
                             return Err(HoldWorkError::InconsistentHold);
                         }
-                        bounds.entry(lock).and_modify(|v| *v = (*v).max(cost)).or_insert(cost);
+                        bounds
+                            .entry(lock)
+                            .and_modify(|v| *v = (*v).max(cost))
+                            .or_insert(cost);
                     }
                     Event::Compute { units: Some(units) } if held.is_some() && *units > 0 => {
                         let (_, cost) = held.as_mut().ok_or(HoldWorkError::InconsistentHold)?;
@@ -944,7 +949,11 @@ pub fn declared_hold_compute_bounds(
                     Vec::new()
                 }
                 Terminator::Jump { target } => vec![target],
-                Terminator::Branch { then_block, else_block, .. } => vec![then_block, else_block],
+                Terminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => vec![then_block, else_block],
             };
             for target in targets {
                 match incoming.entry(target.clone()) {
@@ -1008,7 +1017,11 @@ pub fn verified_hold_cost_bounds(
     if !analyze_cfg(program, SafetyProfile::General).admitted_to_static_gate {
         return Err(HoldCostError::InvalidCfg);
     }
-    let expected = program.functions.iter().map(|f| f.blocks.len()).sum::<usize>();
+    let expected = program
+        .functions
+        .iter()
+        .map(|f| f.blocks.len())
+        .sum::<usize>();
     if costs.len() != expected {
         return Err(HoldCostError::InvalidInventory);
     }
@@ -1017,7 +1030,9 @@ pub fn verified_hold_cost_bounds(
         if !valid_identifier(&row.function)
             || !valid_identifier(&row.block)
             || row.terminator_units == 0
-            || rows.insert((row.function.as_str(), row.block.as_str()), row).is_some()
+            || rows
+                .insert((row.function.as_str(), row.block.as_str()), row)
+                .is_some()
         {
             return Err(HoldCostError::InvalidInventory);
         }
@@ -1025,7 +1040,8 @@ pub fn verified_hold_cost_bounds(
     // Validate every row before computing or invoking the external verifier.
     for function in &program.functions {
         for block in &function.blocks {
-            let row = rows.get(&(function.name.as_str(), block.id.as_str()))
+            let row = rows
+                .get(&(function.name.as_str(), block.id.as_str()))
                 .ok_or(HoldCostError::InvalidInventory)?;
             if row.event_units.len() != block.events.len() || row.event_units.contains(&0) {
                 return Err(HoldCostError::InvalidInventory);
@@ -1039,8 +1055,8 @@ pub fn verified_hold_cost_bounds(
     }
     let mut bounds = BTreeMap::<String, u64>::new();
     for function in &program.functions {
-        let (indexes, order) = predecessors_and_order(function, &mut Vec::new())
-            .ok_or(HoldCostError::InvalidCfg)?;
+        let (indexes, order) =
+            predecessors_and_order(function, &mut Vec::new()).ok_or(HoldCostError::InvalidCfg)?;
         let mut incoming = HashMap::<String, Option<(String, u64)>>::new();
         incoming.insert(function.entry.clone(), None);
         for id in order {
@@ -1056,7 +1072,10 @@ pub fn verified_hold_cost_bounds(
                             return Err(HoldCostError::InconsistentHold);
                         }
                         let total = work.checked_add(*cost).ok_or(HoldCostError::Overflow)?;
-                        bounds.entry(lock).and_modify(|v| *v = (*v).max(total)).or_insert(total);
+                        bounds
+                            .entry(lock)
+                            .and_modify(|v| *v = (*v).max(total))
+                            .or_insert(total);
                     }
                     Event::Compute { .. }
                     | Event::Read { .. }
@@ -1064,7 +1083,9 @@ pub fn verified_hold_cost_bounds(
                     | Event::Borrow { .. }
                     | Event::EndBorrow { .. }
                     | Event::Define { .. }
-                    | Event::Move { .. } if held.is_some() => {
+                    | Event::Move { .. }
+                        if held.is_some() =>
+                    {
                         let (_, work) = held.as_mut().ok_or(HoldCostError::InconsistentHold)?;
                         *work = work.checked_add(*cost).ok_or(HoldCostError::Overflow)?;
                     }
@@ -1073,7 +1094,9 @@ pub fn verified_hold_cost_bounds(
                 }
             }
             if let Some((_, work)) = held.as_mut() {
-                *work = work.checked_add(row.terminator_units).ok_or(HoldCostError::Overflow)?;
+                *work = work
+                    .checked_add(row.terminator_units)
+                    .ok_or(HoldCostError::Overflow)?;
             }
             let targets = match &block.terminator {
                 Terminator::Return => {
@@ -1083,7 +1106,11 @@ pub fn verified_hold_cost_bounds(
                     Vec::new()
                 }
                 Terminator::Jump { target } => vec![target],
-                Terminator::Branch { then_block, else_block, .. } => vec![then_block, else_block],
+                Terminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => vec![then_block, else_block],
             };
             for target in targets {
                 match incoming.entry(target.clone()) {
@@ -1113,7 +1140,10 @@ pub fn verified_hold_cost_bounds(
 mod tests {
     #[test]
     fn complete_hold_cost_counts_acquire_branch_memory_and_release() {
-        struct Evidence { allowed: bool, calls: usize }
+        struct Evidence {
+            allowed: bool,
+            calls: usize,
+        }
         impl HoldCostEvidence for Evidence {
             fn attest(&mut self, _: &CfgProgram, _: &[BlockCost]) -> bool {
                 self.calls += 1;
@@ -1127,31 +1157,75 @@ mod tests {
           {"id":"d","events":[{"kind":"unlock","id":"L"}],"terminator":{"kind":"return"}}
         ]"#)).unwrap();
         let mut costs = vec![
-            BlockCost { function:"f".into(), block:"a".into(), event_units:vec![100,2], terminator_units:3 },
-            BlockCost { function:"f".into(), block:"b".into(), event_units:vec![7], terminator_units:4 },
-            BlockCost { function:"f".into(), block:"c".into(), event_units:vec![3], terminator_units:2 },
-            BlockCost { function:"f".into(), block:"d".into(), event_units:vec![5], terminator_units:100 },
+            BlockCost {
+                function: "f".into(),
+                block: "a".into(),
+                event_units: vec![100, 2],
+                terminator_units: 3,
+            },
+            BlockCost {
+                function: "f".into(),
+                block: "b".into(),
+                event_units: vec![7],
+                terminator_units: 4,
+            },
+            BlockCost {
+                function: "f".into(),
+                block: "c".into(),
+                event_units: vec![3],
+                terminator_units: 2,
+            },
+            BlockCost {
+                function: "f".into(),
+                block: "d".into(),
+                event_units: vec![5],
+                terminator_units: 100,
+            },
         ];
-        let mut e = Evidence { allowed:true, calls:0 };
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e).unwrap()["L"], 21);
-        assert_eq!(e.calls,1);
-        costs.swap(0,3);
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e).unwrap()["L"], 21);
-        e.allowed=false;
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e),Err(HoldCostError::EvidenceDenied));
-        assert_eq!(e.calls,3);
-        costs[0].terminator_units=0;
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e),Err(HoldCostError::InvalidInventory));
-        costs[0].terminator_units=100;
-        costs[2].event_units[0]=2;
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e),Err(HoldCostError::InvalidInventory));
-        costs[2].event_units[0]=3;
-        costs[0].event_units[0]=u64::MAX;
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e),Err(HoldCostError::Overflow));
-        costs[0].event_units[0]=5;
-        costs[0].block="b".into();
-        assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e),Err(HoldCostError::InvalidInventory));
-        assert_eq!(e.calls,3);
+        let mut e = Evidence {
+            allowed: true,
+            calls: 0,
+        };
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e).unwrap()["L"],
+            21
+        );
+        assert_eq!(e.calls, 1);
+        costs.swap(0, 3);
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e).unwrap()["L"],
+            21
+        );
+        e.allowed = false;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::EvidenceDenied)
+        );
+        assert_eq!(e.calls, 3);
+        costs[0].terminator_units = 0;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::InvalidInventory)
+        );
+        costs[0].terminator_units = 100;
+        costs[2].event_units[0] = 2;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::InvalidInventory)
+        );
+        costs[2].event_units[0] = 3;
+        costs[0].event_units[0] = u64::MAX;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::Overflow)
+        );
+        costs[0].event_units[0] = 5;
+        costs[0].block = "b".into();
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::InvalidInventory)
+        );
+        assert_eq!(e.calls, 3);
     }
 
     #[test]
@@ -1246,12 +1320,20 @@ mod tests {
             r#"{"kind":"wait","bounded":true}"#,
             r#"{"kind":"call","target":"f"}"#,
         ] {
-            let blocks = format!(r#"[{{"id":"a","events":[{{"kind":"lock","id":"L"}},{events},{{"kind":"unlock","id":"L"}}],"terminator":{{"kind":"return"}}}}]"#);
+            let blocks = format!(
+                r#"[{{"id":"a","events":[{{"kind":"lock","id":"L"}},{events},{{"kind":"unlock","id":"L"}}],"terminator":{{"kind":"return"}}}}]"#
+            );
             let p: CfgProgram = serde_json::from_str(&base(&blocks)).unwrap();
             assert!(declared_hold_compute_bounds(&p).is_err(), "{events}");
         }
-        let p: CfgProgram = serde_json::from_str(&base(r#"[{"id":"a","events":[{"kind":"lock","id":"L"}],"terminator":{"kind":"return"}}]"#)).unwrap();
-        assert_eq!(declared_hold_compute_bounds(&p), Err(HoldWorkError::InvalidCfg));
+        let p: CfgProgram = serde_json::from_str(&base(
+            r#"[{"id":"a","events":[{"kind":"lock","id":"L"}],"terminator":{"kind":"return"}}]"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            declared_hold_compute_bounds(&p),
+            Err(HoldWorkError::InvalidCfg)
+        );
     }
 
     use super::*;
@@ -1325,8 +1407,19 @@ mod tests {
                 (vec![Event::Cooperate], true),
                 (vec![Event::Wait { bounded: false }], true),
                 (vec![Event::UnsafeFfi], true),
-                (vec![Event::Call { target: "external".into() }], true),
-                (vec![Event::Lock { id: "L".into() }, Event::Unlock { id: "L".into() }], true),
+                (
+                    vec![Event::Call {
+                        target: "external".into(),
+                    }],
+                    true,
+                ),
+                (
+                    vec![
+                        Event::Lock { id: "L".into() },
+                        Event::Unlock { id: "L".into() },
+                    ],
+                    true,
+                ),
                 (vec![Event::Compute { units: Some(1) }], false),
             ] {
                 let mut events = vec![Event::Define { place: "x".into() }];
@@ -1339,9 +1432,13 @@ mod tests {
                 } else if held == 2 {
                     events.push(Event::Lock { id: "outer".into() });
                 }
-                events.push(Event::Call { target: "middle".into() });
+                events.push(Event::Call {
+                    target: "middle".into(),
+                });
                 if held == 1 {
-                    events.push(Event::EndBorrow { loan: "loan".into() });
+                    events.push(Event::EndBorrow {
+                        loan: "loan".into(),
+                    });
                 } else if held == 2 {
                     events.push(Event::Unlock { id: "outer".into() });
                 }
@@ -1350,16 +1447,26 @@ mod tests {
                     effects_complete: true,
                     functions: vec![
                         function("root", events),
-                        function("middle", vec![Event::Call { target: "leaf".into() }]),
+                        function(
+                            "middle",
+                            vec![Event::Call {
+                                target: "leaf".into(),
+                            }],
+                        ),
                         function("leaf", leaf),
                     ],
                 };
                 let r = analyze_cfg(&program, SafetyProfile::General);
                 assert_eq!(
-                    r.diagnostics.iter().any(|d| d.function == "root" && d.code == "ORES-CFG403"),
+                    r.diagnostics
+                        .iter()
+                        .any(|d| d.function == "root" && d.code == "ORES-CFG403"),
                     held != 0 && hazard
                 );
-                assert!(r.diagnostics.iter().any(|d| d.function == "root" && d.code == "ORES-CFG402"));
+                assert!(r
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.function == "root" && d.code == "ORES-CFG402"));
                 assert!(!r.admitted_to_static_gate);
             }
         }
@@ -1368,15 +1475,25 @@ mod tests {
     fn bounded_wait_requires_all_loans_ended_on_cfg_paths() {
         for mutable in [false, true] {
             for release_first in [false, true] {
-                let borrow = format!(r#"{{"kind":"borrow","place":"x","loan":"a","mutable":{mutable}}}"#);
+                let borrow =
+                    format!(r#"{{"kind":"borrow","place":"x","loan":"a","mutable":{mutable}}}"#);
                 let end = r#"{"kind":"end_borrow","loan":"a"}"#;
                 let wait = r#"{"kind":"wait","bounded":true}"#;
-                let events = if release_first { format!("{borrow},{end},{wait}") }
-                    else { format!("{borrow},{wait},{end}") };
-                let blocks = format!(r#"[{{"id":"a","events":[{{"kind":"define","place":"x"}}],"terminator":{{"kind":"jump","target":"b"}}}},{{"id":"b","events":[{events}],"terminator":{{"kind":"return"}}}}]"#);
+                let events = if release_first {
+                    format!("{borrow},{end},{wait}")
+                } else {
+                    format!("{borrow},{wait},{end}")
+                };
+                let blocks = format!(
+                    r#"[{{"id":"a","events":[{{"kind":"define","place":"x"}}],"terminator":{{"kind":"jump","target":"b"}}}},{{"id":"b","events":[{events}],"terminator":{{"kind":"return"}}}}]"#
+                );
                 let r = run(&base(&blocks), SafetyProfile::General);
                 assert_eq!(has(&r, "ORES-CFG204"), !release_first);
-                assert_eq!(r.admitted_to_static_gate, release_first, "{:?}", r.diagnostics);
+                assert_eq!(
+                    r.admitted_to_static_gate, release_first,
+                    "{:?}",
+                    r.diagnostics
+                );
             }
         }
     }

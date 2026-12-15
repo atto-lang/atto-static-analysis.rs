@@ -52,13 +52,19 @@ pub fn infer(program: &Program) -> Result<BTreeMap<String, u8>, Error> {
             if count > MAX_OPERATIONS || depth > MAX_NESTING {
                 return Err(Error::Budget);
             }
-            if let Operation::Loop { iterations, operations } = op {
+            if let Operation::Loop {
+                iterations,
+                operations,
+            } = op
+            {
                 if operations.len() > MAX_OPERATIONS.saturating_sub(count + stack.len()) {
                     return Err(Error::Budget);
                 }
-                stack.extend(operations.iter().map(|op| {
-                    (op, depth + 1, reachable && *iterations != Some(0))
-                }));
+                stack.extend(
+                    operations
+                        .iter()
+                        .map(|op| (op, depth + 1, reachable && *iterations != Some(0))),
+                );
             }
             if !reachable {
                 continue;
@@ -68,7 +74,9 @@ pub fn infer(program: &Program) -> Result<BTreeMap<String, u8>, Error> {
                 Operation::UnboundedWait => UNBOUNDED_WAIT,
                 Operation::UnsafeFfi => UNSAFE_FFI,
                 Operation::Suspend => SUSPEND,
-                Operation::ShareMutable { crosses_actor_boundary: true } => FOREIGN_MUTATION,
+                Operation::ShareMutable {
+                    crosses_actor_boundary: true,
+                } => FOREIGN_MUTATION,
                 Operation::Allocate { .. } => ALLOCATE,
                 Operation::IndirectCall => UNKNOWN,
                 Operation::Call { target } => {
