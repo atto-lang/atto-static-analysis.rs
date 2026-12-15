@@ -369,6 +369,10 @@ fn lock_cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> bool {
 fn call_wait_effects(program: &CfgProgram) -> Option<BTreeMap<String, u8>> {
     use crate::{Function, Operation, Program, SCHEMA_VERSION};
 
+    // Direct library callers need the same identifier bound before cloning.
+    if program.functions.iter().any(|f| !valid_identifier(&f.name)) {
+        return None;
+    }
     let functions = program
         .functions
         .iter()
@@ -944,7 +948,7 @@ mod tests {
                 }],
             }
         }
-        for hold in [false, true] {
+        for held in [0, 1, 2] {
             for (leaf, hazard) in [
                 (vec![Event::Wait { bounded: true }], true),
                 (vec![Event::Suspend], true),
@@ -956,12 +960,20 @@ mod tests {
                 (vec![Event::Compute { units: Some(1) }], false),
             ] {
                 let mut events = vec![Event::Define { place: "x".into() }];
-                if hold {
-                    events.push(Event::Borrow { place: "x".into(), loan: "loan".into(), mutable: true });
+                if held == 1 {
+                    events.push(Event::Borrow {
+                        place: "x".into(),
+                        loan: "loan".into(),
+                        mutable: true,
+                    });
+                } else if held == 2 {
+                    events.push(Event::Lock { id: "outer".into() });
                 }
                 events.push(Event::Call { target: "middle".into() });
-                if hold {
+                if held == 1 {
                     events.push(Event::EndBorrow { loan: "loan".into() });
+                } else if held == 2 {
+                    events.push(Event::Unlock { id: "outer".into() });
                 }
                 let program = CfgProgram {
                     schema_version: 2,
@@ -975,7 +987,7 @@ mod tests {
                 let r = analyze_cfg(&program, SafetyProfile::General);
                 assert_eq!(
                     r.diagnostics.iter().any(|d| d.function == "root" && d.code == "ORES-CFG403"),
-                    hold && hazard
+                    held != 0 && hazard
                 );
                 assert!(r.diagnostics.iter().any(|d| d.function == "root" && d.code == "ORES-CFG402"));
                 assert!(!r.admitted_to_static_gate);
