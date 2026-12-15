@@ -363,6 +363,44 @@ fn lock_cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> bool {
     }
     visited != incoming.len()
 }
+/// Project only possible suspension/wait effects from all supplied CFG blocks.
+/// This is an overapproximation: never use a missing hazard as a complete
+/// compositional ownership, termination, cleanup or lock-order proof.
+fn call_wait_effects(program: &CfgProgram) -> Option<BTreeMap<String, u8>> {
+    use crate::{Function, Operation, Program, SCHEMA_VERSION};
+
+    let functions = program
+        .functions
+        .iter()
+        .map(|function| Function {
+            name: function.name.clone(),
+            operations: function
+                .blocks
+                .iter()
+                .flat_map(|block| block.events.iter())
+                .filter_map(|event| match event {
+                    Event::Lock { .. } => Some(Operation::BlockingIo),
+                    Event::Suspend | Event::Cooperate | Event::Wait { bounded: true } => {
+                        Some(Operation::Suspend)
+                    }
+                    Event::Wait { bounded: false } => Some(Operation::UnboundedWait),
+                    Event::UnsafeFfi => Some(Operation::UnsafeFfi),
+                    Event::Call { target } if valid_identifier(target) => {
+                        Some(Operation::Call { target: target.clone() })
+                    }
+                    Event::Call { .. } => Some(Operation::IndirectCall),
+                    _ => None,
+                })
+                .collect(),
+        })
+        .collect();
+    crate::may_effects::infer(&Program {
+        schema_version: SCHEMA_VERSION,
+        functions,
+    })
+    .ok()
+}
+
 pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
     let mut diagnostics = Vec::new();
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -416,6 +454,7 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
             lock_order_edges: BTreeMap::new(),
         };
     }
+    let wait_effects = call_wait_effects(program);
     let mut names = HashSet::new();
     for f in &program.functions {
         if !valid_identifier(&f.name) || !names.insert(&f.name) {
@@ -694,13 +733,34 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
                         at,
                         "unchecked FFI contract",
                     ),
-                    Event::Call { .. } => diagnostic(
-                        &mut diagnostics,
-                        "ORES-CFG402",
-                        &f.name,
-                        at,
-                        "call lacks compositional proof summary",
-                    ),
+                    Event::Call { target } => {
+                        use crate::may_effects::{BLOCK, SUSPEND, UNBOUNDED_WAIT, UNKNOWN, UNSAFE_FFI};
+                        let bits = wait_effects
+                            .as_ref()
+                            .and_then(|rows| rows.get(target))
+                            .copied()
+                            .unwrap_or(UNKNOWN);
+                        if (!state.loans.is_empty() || !state.held_locks.is_empty())
+                            && bits & (BLOCK | SUSPEND | UNBOUNDED_WAIT | UNKNOWN | UNSAFE_FFI) != 0
+                        {
+                            diagnostic(
+                                &mut diagnostics,
+                                "ORES-CFG403",
+                                &f.name,
+                                at,
+                                "live loan/lock crosses possible transitive wait or unknown effect",
+                            );
+                        }
+                        // A may-effect summary is not a compositional ownership,
+                        // resource identity, cleanup or termination certificate.
+                        diagnostic(
+                            &mut diagnostics,
+                            "ORES-CFG402",
+                            &f.name,
+                            at,
+                            "call lacks compositional proof summary",
+                        );
+                    }
                     Event::MayFail { error } => {
                         if !valid_identifier(error) || !state.pending_errors.insert(error.clone()) {
                             diagnostic(
@@ -869,6 +929,59 @@ mod tests {
         assert!(!r.hard_realtime_certified);
     }
 
+    #[test]
+    fn transitive_call_wait_hazards_preserve_existing_fail_closed_gate() {
+        fn function(name: &str, events: Vec<Event>) -> CfgFunction {
+            CfgFunction {
+                name: name.into(),
+                entry: "a".into(),
+                max_uninterrupted_units: Some(10),
+                allow_error_propagation: false,
+                blocks: vec![CfgBlock {
+                    id: "a".into(),
+                    events,
+                    terminator: Terminator::Return,
+                }],
+            }
+        }
+        for hold in [false, true] {
+            for (leaf, hazard) in [
+                (vec![Event::Wait { bounded: true }], true),
+                (vec![Event::Suspend], true),
+                (vec![Event::Cooperate], true),
+                (vec![Event::Wait { bounded: false }], true),
+                (vec![Event::UnsafeFfi], true),
+                (vec![Event::Call { target: "external".into() }], true),
+                (vec![Event::Lock { id: "L".into() }, Event::Unlock { id: "L".into() }], true),
+                (vec![Event::Compute { units: Some(1) }], false),
+            ] {
+                let mut events = vec![Event::Define { place: "x".into() }];
+                if hold {
+                    events.push(Event::Borrow { place: "x".into(), loan: "loan".into(), mutable: true });
+                }
+                events.push(Event::Call { target: "middle".into() });
+                if hold {
+                    events.push(Event::EndBorrow { loan: "loan".into() });
+                }
+                let program = CfgProgram {
+                    schema_version: 2,
+                    effects_complete: true,
+                    functions: vec![
+                        function("root", events),
+                        function("middle", vec![Event::Call { target: "leaf".into() }]),
+                        function("leaf", leaf),
+                    ],
+                };
+                let r = analyze_cfg(&program, SafetyProfile::General);
+                assert_eq!(
+                    r.diagnostics.iter().any(|d| d.function == "root" && d.code == "ORES-CFG403"),
+                    hold && hazard
+                );
+                assert!(r.diagnostics.iter().any(|d| d.function == "root" && d.code == "ORES-CFG402"));
+                assert!(!r.admitted_to_static_gate);
+            }
+        }
+    }
     #[test]
     fn bounded_wait_requires_all_loans_ended_on_cfg_paths() {
         for mutable in [false, true] {
