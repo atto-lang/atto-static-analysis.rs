@@ -1016,9 +1016,7 @@ pub fn verified_hold_cost_bounds(
     for row in costs {
         if !valid_identifier(&row.function)
             || !valid_identifier(&row.block)
-            || row.event_units.len() > MAX_EVENTS
             || row.terminator_units == 0
-            || row.event_units.contains(&0)
             || rows.insert((row.function.as_str(), row.block.as_str()), row).is_some()
         {
             return Err(HoldCostError::InvalidInventory);
@@ -1029,7 +1027,7 @@ pub fn verified_hold_cost_bounds(
         for block in &function.blocks {
             let row = rows.get(&(function.name.as_str(), block.id.as_str()))
                 .ok_or(HoldCostError::InvalidInventory)?;
-            if row.event_units.len() != block.events.len() {
+            if row.event_units.len() != block.events.len() || row.event_units.contains(&0) {
                 return Err(HoldCostError::InvalidInventory);
             }
             for (event, cost) in block.events.iter().zip(&row.event_units) {
@@ -1154,6 +1152,76 @@ mod tests {
         costs[0].block="b".into();
         assert_eq!(verified_hold_cost_bounds(&p,&costs,&mut e),Err(HoldCostError::InvalidInventory));
         assert_eq!(e.calls,3);
+    }
+
+    #[test]
+    fn hold_cost_matches_wide_integer_path_oracle() {
+        struct Evidence(usize);
+        impl HoldCostEvidence for Evidence {
+            fn attest(&mut self, _: &CfgProgram, _: &[BlockCost]) -> bool {
+                self.0 += 1;
+                true
+            }
+        }
+        let p: CfgProgram = serde_json::from_str(&base(r#"[
+          {"id":"a","events":[{"kind":"define","place":"cond"},{"kind":"lock","id":"L"}],"terminator":{"kind":"branch","condition":"cond","then_block":"b","else_block":"c"}},
+          {"id":"b","events":[{"kind":"compute","units":1}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"c","events":[{"kind":"compute","units":1}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"d","events":[{"kind":"unlock","id":"L"}],"terminator":{"kind":"return"}}
+        ]"#)).unwrap();
+        let values = [1_u64, 2, 64, u64::MAX];
+        let mut accepted = 0;
+        let mut rejected = 0;
+        let mut e = Evidence(0);
+        for code in 0..4_usize.pow(7) {
+            let mut x = code;
+            let w = std::array::from_fn::<_, 7, _>(|_| {
+                let v = values[x % 4];
+                x /= 4;
+                v
+            });
+            let costs = vec![
+                BlockCost {
+                    function: "f".into(),
+                    block: "a".into(),
+                    event_units: vec![1, w[0]],
+                    terminator_units: w[1],
+                },
+                BlockCost {
+                    function: "f".into(),
+                    block: "b".into(),
+                    event_units: vec![w[2]],
+                    terminator_units: w[3],
+                },
+                BlockCost {
+                    function: "f".into(),
+                    block: "c".into(),
+                    event_units: vec![w[4]],
+                    terminator_units: w[5],
+                },
+                BlockCost {
+                    function: "f".into(),
+                    block: "d".into(),
+                    event_units: vec![w[6]],
+                    terminator_units: 1,
+                },
+            ];
+            let wide = w.map(u128::from);
+            let oracle = (wide[0] + wide[1] + wide[2] + wide[3] + wide[6])
+                .max(wide[0] + wide[1] + wide[4] + wide[5] + wide[6]);
+            let result = verified_hold_cost_bounds(&p, &costs, &mut e);
+            match u64::try_from(oracle) {
+                Ok(expected) => {
+                    assert_eq!(result.unwrap()["L"], expected);
+                    accepted += 1;
+                }
+                Err(_) => {
+                    assert_eq!(result, Err(HoldCostError::Overflow));
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!((accepted, rejected, e.0), (2187, 14197, 2187));
     }
 
     #[test]
