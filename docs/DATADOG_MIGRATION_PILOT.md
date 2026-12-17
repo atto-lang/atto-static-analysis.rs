@@ -1,0 +1,6 @@
+# Draft: Design native incremental analysis pilot
+
+Consume compiler-admitted source facts and proposed tree-sitter syntax view, not independent type/ownership assumptions. Run native CLI with bounded parallel per-file syntax rules, deterministic ordering by normalized path/span/code, and no execution of analyzed source. Start with syntax diagnostics and one independently specified lint; semantic finding requires pinned typed evidence. Cache by file digest, rule version and dependency context; compare clean vs incremental findings after edits and deletions. Test malformed UTF-8, incomplete code, cancellation, memory budget and false positives. Measure 100/1k/10k-file scan wall/RSS; do not claim Java migration gains until controlled comparison. Coordinate Java #1082 and Rust compiler fact producers.
+
+## Dependencies and gates
+See [benchmark protocol](https://github.com/atto-lang/atto-benchmarks/pull/16), [syntax agreement](https://github.com/atto-lang/atto-spec/pull/522) and [evidence admission](https://github.com/atto-lang/atto-platform-conformance/pull/1264). Reconcile existing Atto and legacy work before coding. Exact-head execution required; this is a draft design, not tested support.
