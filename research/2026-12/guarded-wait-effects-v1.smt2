@@ -1,0 +1,58 @@
+; Abstract may-effect propagation and guarded wait admission, not MIR extraction.
+; Expected: unsat unsat unsat unsat sat sat sat.
+(set-logic QF_BV)
+(declare-const leaf (_ BitVec 8))
+(declare-const middle (_ BitVec 8))
+(declare-const root (_ BitVec 8))
+(declare-const guard Bool)
+(define-fun subset ((a (_ BitVec 8)) (b (_ BitVec 8))) Bool (= (bvand a b) a))
+; BLOCK=1, UNBOUNDED_WAIT=2, UNSAFE_FFI=4, SUSPEND=8, UNKNOWN=64.
+(define-fun hazard ((a (_ BitVec 8))) Bool (distinct (bvand a #x4f) #x00))
+(define-fun deny ((g Bool) (a (_ BitVec 8))) Bool (and g (hazard a)))
+; Every propagation step includes the callee's facts.
+(push)
+(assert (not (subset leaf (bvor middle leaf))))
+(check-sat)
+(pop)
+; A sound summary on each edge is transitive along the call path.
+(push)
+(assert (and (subset leaf middle) (subset middle root)))
+(assert (not (subset leaf root)))
+(check-sat)
+(pop)
+; Holding a guard and a reachable hazard cannot evade the effect gate.
+(push)
+(assert (and guard (subset leaf middle) (subset middle root) (hazard leaf)))
+(assert (not (deny guard root)))
+(check-sat)
+(pop)
+; UNKNOWN must not be interpreted as non-waiting.
+(push)
+(assert guard)
+(assert (subset #x40 root))
+(assert (not (deny guard root)))
+(check-sat)
+(pop)
+; Mutant: omitting SUSPEND from the mask admits a bounded wait under a guard.
+(push)
+(assert guard)
+(assert (= root #x08))
+(assert (deny guard root))
+(assert (not (and guard (distinct (bvand root #x47) #x00))))
+(check-sat)
+(pop)
+; Mutant: omitting UNKNOWN admits an unresolved call under a guard.
+(push)
+(assert guard)
+(assert (= root #x40))
+(assert (deny guard root))
+(assert (not (and guard (distinct (bvand root #x0f) #x00))))
+(check-sat)
+(pop)
+; Nonvacuity: the effect hazard gate alone allows a neutral effect row.
+(push)
+(assert guard)
+(assert (= root #x00))
+(assert (not (deny guard root)))
+(check-sat)
+(pop)

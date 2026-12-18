@@ -363,6 +363,48 @@ fn lock_cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> bool {
     }
     visited != incoming.len()
 }
+/// Project only possible suspension/wait effects from all supplied CFG blocks.
+/// This is an overapproximation: never use a missing hazard as a complete
+/// compositional ownership, termination, cleanup or lock-order proof.
+fn call_wait_effects(program: &CfgProgram) -> Option<BTreeMap<String, u8>> {
+    use crate::{Function, Operation, Program, SCHEMA_VERSION};
+
+    // Direct library callers need the same identifier bound before cloning.
+    if program.functions.iter().any(|f| !valid_identifier(&f.name)) {
+        return None;
+    }
+    let functions = program
+        .functions
+        .iter()
+        .map(|function| Function {
+            name: function.name.clone(),
+            operations: function
+                .blocks
+                .iter()
+                .flat_map(|block| block.events.iter())
+                .filter_map(|event| match event {
+                    Event::Lock { .. } => Some(Operation::BlockingIo),
+                    Event::Suspend | Event::Cooperate | Event::Wait { bounded: true } => {
+                        Some(Operation::Suspend)
+                    }
+                    Event::Wait { bounded: false } => Some(Operation::UnboundedWait),
+                    Event::UnsafeFfi => Some(Operation::UnsafeFfi),
+                    Event::Call { target } if valid_identifier(target) => Some(Operation::Call {
+                        target: target.clone(),
+                    }),
+                    Event::Call { .. } => Some(Operation::IndirectCall),
+                    _ => None,
+                })
+                .collect(),
+        })
+        .collect();
+    crate::may_effects::infer(&Program {
+        schema_version: SCHEMA_VERSION,
+        functions,
+    })
+    .ok()
+}
+
 pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
     let mut diagnostics = Vec::new();
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -416,6 +458,7 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
             lock_order_edges: BTreeMap::new(),
         };
     }
+    let wait_effects = call_wait_effects(program);
     let mut names = HashSet::new();
     for f in &program.functions {
         if !valid_identifier(&f.name) || !names.insert(&f.name) {
@@ -658,13 +701,13 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
                         }
                     }
                     Event::Wait { bounded } => {
-                        if !bounded || !state.held_locks.is_empty() {
+                        if !bounded || !state.held_locks.is_empty() || !state.loans.is_empty() {
                             diagnostic(
                                 &mut diagnostics,
                                 "ORES-CFG204",
                                 &f.name,
                                 at,
-                                "unbounded wait / wait under lock",
+                                "unbounded wait or wait with live loan/lock",
                             );
                         }
                     }
@@ -694,13 +737,36 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
                         at,
                         "unchecked FFI contract",
                     ),
-                    Event::Call { .. } => diagnostic(
-                        &mut diagnostics,
-                        "ORES-CFG402",
-                        &f.name,
-                        at,
-                        "call lacks compositional proof summary",
-                    ),
+                    Event::Call { target } => {
+                        use crate::may_effects::{
+                            BLOCK, SUSPEND, UNBOUNDED_WAIT, UNKNOWN, UNSAFE_FFI,
+                        };
+                        let bits = wait_effects
+                            .as_ref()
+                            .and_then(|rows| rows.get(target))
+                            .copied()
+                            .unwrap_or(UNKNOWN);
+                        if (!state.loans.is_empty() || !state.held_locks.is_empty())
+                            && bits & (BLOCK | SUSPEND | UNBOUNDED_WAIT | UNKNOWN | UNSAFE_FFI) != 0
+                        {
+                            diagnostic(
+                                &mut diagnostics,
+                                "ORES-CFG403",
+                                &f.name,
+                                at,
+                                "live loan/lock crosses possible transitive wait or unknown effect",
+                            );
+                        }
+                        // A may-effect summary is not a compositional ownership,
+                        // resource identity, cleanup or termination certificate.
+                        diagnostic(
+                            &mut diagnostics,
+                            "ORES-CFG402",
+                            &f.name,
+                            at,
+                            "call lacks compositional proof summary",
+                        );
+                    }
                     Event::MayFail { error } => {
                         if !valid_identifier(error) || !state.pending_errors.insert(error.clone()) {
                             diagnostic(
@@ -818,8 +884,458 @@ pub fn analyze_cfg(program: &CfgProgram, profile: SafetyProfile) -> CfgReport {
         lock_order_edges: edges.into_iter().map(|(k,v)| (k,v.into_iter().collect())).collect(),
     }
 }
+
+/// Upper bounds on explicitly declared compute units between a successful
+/// exclusive acquisition and its matched release in the acyclic scalar CFG.
+/// This is NOT a wall-clock bound, full work bound or compiler attestation.
+/// No implicit cost is assigned to memory, cleanup or resource operations.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HoldWorkError {
+    InvalidCfg,
+    UnsupportedHeldEffect,
+    Overflow,
+    InconsistentHold,
+}
+
+/// Restricted candidate analysis. A nested acquisition can itself block;
+/// therefore it is rejected while any resource is held. Only explicit
+/// positive-cost Compute events may occur inside a held interval.
+/// Branch terminators and release are abstract model operations, not
+/// measured or bounded real execution time. The existing CFG gate remains
+/// authoritative for ownership, effects, ordering, and complete releases.
+pub fn declared_hold_compute_bounds(
+    program: &CfgProgram,
+) -> Result<BTreeMap<String, u64>, HoldWorkError> {
+    if !analyze_cfg(program, SafetyProfile::General).admitted_to_static_gate {
+        return Err(HoldWorkError::InvalidCfg);
+    }
+    let mut bounds = BTreeMap::<String, u64>::new();
+    for function in &program.functions {
+        let (indexes, order) =
+            predecessors_and_order(function, &mut Vec::new()).ok_or(HoldWorkError::InvalidCfg)?;
+        // A join keeps the maximum cumulative cost for the same held identity.
+        // None represents no live acquisition, not an unknown bound.
+        let mut incoming = HashMap::<String, Option<(String, u64)>>::new();
+        incoming.insert(function.entry.clone(), None);
+        for id in order {
+            let mut held = incoming.remove(&id).ok_or(HoldWorkError::InvalidCfg)?;
+            let block = &function.blocks[*indexes.get(&id).ok_or(HoldWorkError::InvalidCfg)?];
+            for event in &block.events {
+                match event {
+                    Event::Lock { id } if held.is_none() => held = Some((id.clone(), 0)),
+                    Event::Unlock { id } => {
+                        let (lock, cost) = held.take().ok_or(HoldWorkError::InconsistentHold)?;
+                        if lock != *id {
+                            return Err(HoldWorkError::InconsistentHold);
+                        }
+                        bounds
+                            .entry(lock)
+                            .and_modify(|v| *v = (*v).max(cost))
+                            .or_insert(cost);
+                    }
+                    Event::Compute { units: Some(units) } if held.is_some() && *units > 0 => {
+                        let (_, cost) = held.as_mut().ok_or(HoldWorkError::InconsistentHold)?;
+                        *cost = cost.checked_add(*units).ok_or(HoldWorkError::Overflow)?;
+                    }
+                    _ if held.is_some() => return Err(HoldWorkError::UnsupportedHeldEffect),
+                    _ => {}
+                }
+            }
+            let targets = match &block.terminator {
+                Terminator::Return => {
+                    if held.is_some() {
+                        return Err(HoldWorkError::InconsistentHold);
+                    }
+                    Vec::new()
+                }
+                Terminator::Jump { target } => vec![target],
+                Terminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => vec![then_block, else_block],
+            };
+            for target in targets {
+                match incoming.entry(target.clone()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(held.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        match (entry.get_mut(), &held) {
+                            (None, None) => {}
+                            (Some((old_id, old)), Some((new_id, new))) if old_id == new_id => {
+                                *old = (*old).max(*new);
+                            }
+                            _ => return Err(HoldWorkError::InconsistentHold),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+/// Positive abstract cost for each event and the block terminator.
+/// The acquisition cost includes its entire bounded post-admission tail;
+/// the release cost includes cleanup through physical release.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BlockCost {
+    pub function: String,
+    pub block: String,
+    pub event_units: Vec<u64>,
+    pub terminator_units: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HoldCostError {
+    InvalidCfg,
+    InvalidInventory,
+    UnsupportedHeldEffect,
+    Overflow,
+    InconsistentHold,
+    EvidenceDenied,
+}
+
+/// A trusted independent verifier must bind this exact CFG and cost inventory
+/// to the compiler-produced typed source, lowering, artifact and target.
+/// A caller-supplied allow-all closure is NOT authentication.
+pub trait HoldCostEvidence {
+    fn attest(&mut self, program: &CfgProgram, costs: &[BlockCost]) -> bool;
+}
+
+/// Conditional per-lock abstract-work estimate for a closed acyclic scalar
+/// profile. Every event and terminator requires a positive cost. The verifier
+/// must establish completeness, including implicit effects and physical release.
+/// Not a WCET or scheduler certificate; no nested resource acquisition,
+/// suspension, opaque call, allocation, or unchecked cleanup while held.
+pub fn verified_hold_cost_bounds(
+    program: &CfgProgram,
+    costs: &[BlockCost],
+    evidence: &mut dyn HoldCostEvidence,
+) -> Result<BTreeMap<String, u64>, HoldCostError> {
+    if !analyze_cfg(program, SafetyProfile::General).admitted_to_static_gate {
+        return Err(HoldCostError::InvalidCfg);
+    }
+    let expected = program
+        .functions
+        .iter()
+        .map(|f| f.blocks.len())
+        .sum::<usize>();
+    if costs.len() != expected {
+        return Err(HoldCostError::InvalidInventory);
+    }
+    let mut rows = BTreeMap::new();
+    for row in costs {
+        if !valid_identifier(&row.function)
+            || !valid_identifier(&row.block)
+            || row.terminator_units == 0
+            || rows
+                .insert((row.function.as_str(), row.block.as_str()), row)
+                .is_some()
+        {
+            return Err(HoldCostError::InvalidInventory);
+        }
+    }
+    // Validate every row before computing or invoking the external verifier.
+    for function in &program.functions {
+        for block in &function.blocks {
+            let row = rows
+                .get(&(function.name.as_str(), block.id.as_str()))
+                .ok_or(HoldCostError::InvalidInventory)?;
+            if row.event_units.len() != block.events.len() || row.event_units.contains(&0) {
+                return Err(HoldCostError::InvalidInventory);
+            }
+            for (event, cost) in block.events.iter().zip(&row.event_units) {
+                if matches!(event, Event::Compute { units: Some(u) } if u > cost) {
+                    return Err(HoldCostError::InvalidInventory);
+                }
+            }
+        }
+    }
+    let mut bounds = BTreeMap::<String, u64>::new();
+    for function in &program.functions {
+        let (indexes, order) =
+            predecessors_and_order(function, &mut Vec::new()).ok_or(HoldCostError::InvalidCfg)?;
+        let mut incoming = HashMap::<String, Option<(String, u64)>>::new();
+        incoming.insert(function.entry.clone(), None);
+        for id in order {
+            let mut held = incoming.remove(&id).ok_or(HoldCostError::InvalidCfg)?;
+            let block = &function.blocks[*indexes.get(&id).ok_or(HoldCostError::InvalidCfg)?];
+            let row = rows[&(function.name.as_str(), id.as_str())];
+            for (event, cost) in block.events.iter().zip(&row.event_units) {
+                match event {
+                    Event::Lock { id } if held.is_none() => held = Some((id.clone(), *cost)),
+                    Event::Unlock { id } => {
+                        let (lock, work) = held.take().ok_or(HoldCostError::InconsistentHold)?;
+                        if lock != *id {
+                            return Err(HoldCostError::InconsistentHold);
+                        }
+                        let total = work.checked_add(*cost).ok_or(HoldCostError::Overflow)?;
+                        bounds
+                            .entry(lock)
+                            .and_modify(|v| *v = (*v).max(total))
+                            .or_insert(total);
+                    }
+                    Event::Compute { .. }
+                    | Event::Read { .. }
+                    | Event::Write { .. }
+                    | Event::Borrow { .. }
+                    | Event::EndBorrow { .. }
+                    | Event::Define { .. }
+                    | Event::Move { .. }
+                        if held.is_some() =>
+                    {
+                        let (_, work) = held.as_mut().ok_or(HoldCostError::InconsistentHold)?;
+                        *work = work.checked_add(*cost).ok_or(HoldCostError::Overflow)?;
+                    }
+                    _ if held.is_some() => return Err(HoldCostError::UnsupportedHeldEffect),
+                    _ => {}
+                }
+            }
+            if let Some((_, work)) = held.as_mut() {
+                *work = work
+                    .checked_add(row.terminator_units)
+                    .ok_or(HoldCostError::Overflow)?;
+            }
+            let targets = match &block.terminator {
+                Terminator::Return => {
+                    if held.is_some() {
+                        return Err(HoldCostError::InconsistentHold);
+                    }
+                    Vec::new()
+                }
+                Terminator::Jump { target } => vec![target],
+                Terminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                } => vec![then_block, else_block],
+            };
+            for target in targets {
+                match incoming.entry(target.clone()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(held.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        match (entry.get_mut(), &held) {
+                            (None, None) => {}
+                            (Some((old_id, old)), Some((new_id, new))) if old_id == new_id => {
+                                *old = (*old).max(*new);
+                            }
+                            _ => return Err(HoldCostError::InconsistentHold),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !evidence.attest(program, costs) {
+        return Err(HoldCostError::EvidenceDenied);
+    }
+    Ok(bounds)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn complete_hold_cost_counts_acquire_branch_memory_and_release() {
+        struct Evidence {
+            allowed: bool,
+            calls: usize,
+        }
+        impl HoldCostEvidence for Evidence {
+            fn attest(&mut self, _: &CfgProgram, _: &[BlockCost]) -> bool {
+                self.calls += 1;
+                self.allowed
+            }
+        }
+        let p: CfgProgram = serde_json::from_str(&base(r#"[
+          {"id":"a","events":[{"kind":"define","place":"cond"},{"kind":"lock","id":"L"}],"terminator":{"kind":"branch","condition":"cond","then_block":"b","else_block":"c"}},
+          {"id":"b","events":[{"kind":"write","place":"cond"}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"c","events":[{"kind":"compute","units":3}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"d","events":[{"kind":"unlock","id":"L"}],"terminator":{"kind":"return"}}
+        ]"#)).unwrap();
+        let mut costs = vec![
+            BlockCost {
+                function: "f".into(),
+                block: "a".into(),
+                event_units: vec![100, 2],
+                terminator_units: 3,
+            },
+            BlockCost {
+                function: "f".into(),
+                block: "b".into(),
+                event_units: vec![7],
+                terminator_units: 4,
+            },
+            BlockCost {
+                function: "f".into(),
+                block: "c".into(),
+                event_units: vec![3],
+                terminator_units: 2,
+            },
+            BlockCost {
+                function: "f".into(),
+                block: "d".into(),
+                event_units: vec![5],
+                terminator_units: 100,
+            },
+        ];
+        let mut e = Evidence {
+            allowed: true,
+            calls: 0,
+        };
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e).unwrap()["L"],
+            21
+        );
+        assert_eq!(e.calls, 1);
+        costs.swap(0, 3);
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e).unwrap()["L"],
+            21
+        );
+        e.allowed = false;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::EvidenceDenied)
+        );
+        assert_eq!(e.calls, 3);
+        costs[0].terminator_units = 0;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::InvalidInventory)
+        );
+        costs[0].terminator_units = 100;
+        costs[2].event_units[0] = 2;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::InvalidInventory)
+        );
+        costs[2].event_units[0] = 3;
+        costs[0].event_units[0] = u64::MAX;
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::Overflow)
+        );
+        costs[0].event_units[0] = 5;
+        costs[0].block = "b".into();
+        assert_eq!(
+            verified_hold_cost_bounds(&p, &costs, &mut e),
+            Err(HoldCostError::InvalidInventory)
+        );
+        assert_eq!(e.calls, 3);
+    }
+
+    #[test]
+    fn hold_cost_matches_wide_integer_path_oracle() {
+        struct Evidence(usize);
+        impl HoldCostEvidence for Evidence {
+            fn attest(&mut self, _: &CfgProgram, _: &[BlockCost]) -> bool {
+                self.0 += 1;
+                true
+            }
+        }
+        let p: CfgProgram = serde_json::from_str(&base(r#"[
+          {"id":"a","events":[{"kind":"define","place":"cond"},{"kind":"lock","id":"L"}],"terminator":{"kind":"branch","condition":"cond","then_block":"b","else_block":"c"}},
+          {"id":"b","events":[{"kind":"compute","units":1}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"c","events":[{"kind":"compute","units":1}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"d","events":[{"kind":"unlock","id":"L"}],"terminator":{"kind":"return"}}
+        ]"#)).unwrap();
+        let values = [1_u64, 2, 64, u64::MAX];
+        let mut accepted = 0;
+        let mut rejected = 0;
+        let mut e = Evidence(0);
+        for code in 0..4_usize.pow(7) {
+            let mut x = code;
+            let w = std::array::from_fn::<_, 7, _>(|_| {
+                let v = values[x % 4];
+                x /= 4;
+                v
+            });
+            let costs = vec![
+                BlockCost {
+                    function: "f".into(),
+                    block: "a".into(),
+                    event_units: vec![1, w[0]],
+                    terminator_units: w[1],
+                },
+                BlockCost {
+                    function: "f".into(),
+                    block: "b".into(),
+                    event_units: vec![w[2]],
+                    terminator_units: w[3],
+                },
+                BlockCost {
+                    function: "f".into(),
+                    block: "c".into(),
+                    event_units: vec![w[4]],
+                    terminator_units: w[5],
+                },
+                BlockCost {
+                    function: "f".into(),
+                    block: "d".into(),
+                    event_units: vec![w[6]],
+                    terminator_units: 1,
+                },
+            ];
+            let wide = w.map(u128::from);
+            let oracle = (wide[0] + wide[1] + wide[2] + wide[3] + wide[6])
+                .max(wide[0] + wide[1] + wide[4] + wide[5] + wide[6]);
+            let result = verified_hold_cost_bounds(&p, &costs, &mut e);
+            match u64::try_from(oracle) {
+                Ok(expected) => {
+                    assert_eq!(result.unwrap()["L"], expected);
+                    accepted += 1;
+                }
+                Err(_) => {
+                    assert_eq!(result, Err(HoldCostError::Overflow));
+                    rejected += 1;
+                }
+            }
+        }
+        assert_eq!((accepted, rejected, e.0), (2187, 14197, 2187));
+    }
+
+    #[test]
+    fn hold_work_uses_worst_branch_and_excludes_outside_compute() {
+        let p: CfgProgram = serde_json::from_str(&base(r#"[
+          {"id":"a","events":[{"kind":"define","place":"cond"},{"kind":"compute","units":100},{"kind":"lock","id":"L"},{"kind":"compute","units":2}],"terminator":{"kind":"branch","condition":"cond","then_block":"b","else_block":"c"}},
+          {"id":"b","events":[{"kind":"compute","units":7}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"c","events":[{"kind":"compute","units":3}],"terminator":{"kind":"jump","target":"d"}},
+          {"id":"d","events":[{"kind":"compute","units":4},{"kind":"unlock","id":"L"},{"kind":"compute","units":100},{"kind":"lock","id":"L"},{"kind":"compute","units":1},{"kind":"unlock","id":"L"}],"terminator":{"kind":"return"}}
+        ]"#)).unwrap();
+        assert_eq!(declared_hold_compute_bounds(&p).unwrap()["L"], 13);
+    }
+
+    #[test]
+    fn hold_work_rejects_unsupported_effects_and_unbalanced_paths() {
+        for events in [
+            r#"{"kind":"lock","id":"inner"},{"kind":"unlock","id":"inner"}"#,
+            r#"{"kind":"allocate","bytes":0}"#,
+            r#"{"kind":"define","place":"x"}"#,
+            r#"{"kind":"compute","units":null}"#,
+            r#"{"kind":"compute","units":18446744073709551615},{"kind":"compute","units":1}"#,
+            r#"{"kind":"wait","bounded":true}"#,
+            r#"{"kind":"call","target":"f"}"#,
+        ] {
+            let blocks = format!(
+                r#"[{{"id":"a","events":[{{"kind":"lock","id":"L"}},{events},{{"kind":"unlock","id":"L"}}],"terminator":{{"kind":"return"}}}}]"#
+            );
+            let p: CfgProgram = serde_json::from_str(&base(&blocks)).unwrap();
+            assert!(declared_hold_compute_bounds(&p).is_err(), "{events}");
+        }
+        let p: CfgProgram = serde_json::from_str(&base(
+            r#"[{"id":"a","events":[{"kind":"lock","id":"L"}],"terminator":{"kind":"return"}}]"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            declared_hold_compute_bounds(&p),
+            Err(HoldWorkError::InvalidCfg)
+        );
+    }
+
     use super::*;
     fn run(body: &str, mode: SafetyProfile) -> CfgReport {
         let program: CfgProgram = serde_json::from_str(body).unwrap();
@@ -869,6 +1385,118 @@ mod tests {
         assert!(!r.hard_realtime_certified);
     }
 
+    #[test]
+    fn transitive_call_wait_hazards_preserve_existing_fail_closed_gate() {
+        fn function(name: &str, events: Vec<Event>) -> CfgFunction {
+            CfgFunction {
+                name: name.into(),
+                entry: "a".into(),
+                max_uninterrupted_units: Some(10),
+                allow_error_propagation: false,
+                blocks: vec![CfgBlock {
+                    id: "a".into(),
+                    events,
+                    terminator: Terminator::Return,
+                }],
+            }
+        }
+        for held in [0, 1, 2] {
+            for (leaf, hazard) in [
+                (vec![Event::Wait { bounded: true }], true),
+                (vec![Event::Suspend], true),
+                (vec![Event::Cooperate], true),
+                (vec![Event::Wait { bounded: false }], true),
+                (vec![Event::UnsafeFfi], true),
+                (
+                    vec![Event::Call {
+                        target: "external".into(),
+                    }],
+                    true,
+                ),
+                (
+                    vec![
+                        Event::Lock { id: "L".into() },
+                        Event::Unlock { id: "L".into() },
+                    ],
+                    true,
+                ),
+                (vec![Event::Compute { units: Some(1) }], false),
+            ] {
+                let mut events = vec![Event::Define { place: "x".into() }];
+                if held == 1 {
+                    events.push(Event::Borrow {
+                        place: "x".into(),
+                        loan: "loan".into(),
+                        mutable: true,
+                    });
+                } else if held == 2 {
+                    events.push(Event::Lock { id: "outer".into() });
+                }
+                events.push(Event::Call {
+                    target: "middle".into(),
+                });
+                if held == 1 {
+                    events.push(Event::EndBorrow {
+                        loan: "loan".into(),
+                    });
+                } else if held == 2 {
+                    events.push(Event::Unlock { id: "outer".into() });
+                }
+                let program = CfgProgram {
+                    schema_version: 2,
+                    effects_complete: true,
+                    functions: vec![
+                        function("root", events),
+                        function(
+                            "middle",
+                            vec![Event::Call {
+                                target: "leaf".into(),
+                            }],
+                        ),
+                        function("leaf", leaf),
+                    ],
+                };
+                let r = analyze_cfg(&program, SafetyProfile::General);
+                assert_eq!(
+                    r.diagnostics
+                        .iter()
+                        .any(|d| d.function == "root" && d.code == "ORES-CFG403"),
+                    held != 0 && hazard
+                );
+                assert!(r
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.function == "root" && d.code == "ORES-CFG402"));
+                assert!(!r.admitted_to_static_gate);
+            }
+        }
+    }
+    #[test]
+    fn bounded_wait_requires_all_loans_ended_on_cfg_paths() {
+        for mutable in [false, true] {
+            for release_first in [false, true] {
+                let borrow =
+                    format!(r#"{{"kind":"borrow","place":"x","loan":"a","mutable":{mutable}}}"#);
+                let end = r#"{"kind":"end_borrow","loan":"a"}"#;
+                let wait = r#"{"kind":"wait","bounded":true}"#;
+                let events = if release_first {
+                    format!("{borrow},{end},{wait}")
+                } else {
+                    format!("{borrow},{wait},{end}")
+                };
+                let blocks = format!(
+                    r#"[{{"id":"a","events":[{{"kind":"define","place":"x"}}],"terminator":{{"kind":"jump","target":"b"}}}},{{"id":"b","events":[{events}],"terminator":{{"kind":"return"}}}}]"#
+                );
+                let r = run(&base(&blocks), SafetyProfile::General);
+                assert_eq!(has(&r, "ORES-CFG204"), !release_first);
+                assert_eq!(
+                    r.admitted_to_static_gate, release_first,
+                    "{:?}",
+                    r.diagnostics
+                );
+            }
+        }
+    }
     #[test]
     fn straight_line_valid() {
         let r = run(
