@@ -20,6 +20,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Parse local exact-head producer/consumer gate (no external checkouts)
         run: python3 -m py_compile scripts/verify-cross-backend-static-facts-v0.py
+      - name: Replay declared hold-compute branch oracle
+        run: node research/2026-12/hold-compute-join.mjs
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --workspace --all-targets
       - run: cargo run --locked -p ores-analyze -- --flow examples/flow-scalar-from-rust.json hard
